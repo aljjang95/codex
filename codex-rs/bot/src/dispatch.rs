@@ -121,10 +121,10 @@ pub fn start_entry(home: &BotHome, entry_path: &Path, entry: &InboxEntry) -> Res
             };
             std::fs::create_dir_all(home.job_dir(id))
                 .with_context(|| format!("failed to create job dir for {id}"))?;
-            std::fs::write(home.turn_prompt_file(id, 1), prompt)
+            std::fs::write(home.turn_prompt_file(id, /*turn*/ 1), prompt)
                 .with_context(|| format!("failed to write prompt for {id}"))?;
             save_job(home, &job)?;
-            if let Err(err) = spawn_worker(home, id, 1) {
+            if let Err(err) = spawn_worker(home, id, /*turn*/ 1) {
                 let mut failed = job;
                 failed.status = JobStatus::Failed;
                 failed.error = Some(format!("failed to spawn worker: {err:#}"));
