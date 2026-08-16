@@ -87,6 +87,14 @@ fn run_exec_turn(home: &BotHome, job: &mut JobRecord, turn: u32) -> Result<TurnO
     let prompt = std::fs::read_to_string(&prompt_path)
         .with_context(|| format!("failed to read {}", prompt_path.display()))?;
 
+    // Remove any previous turn's final message so a failed turn cannot
+    // surface a stale `last_message`.
+    let last_message_file = home.last_message_file(&job.id);
+    if last_message_file.exists() {
+        std::fs::remove_file(&last_message_file)
+            .with_context(|| format!("failed to remove {}", last_message_file.display()))?;
+    }
+
     let codex_bin = std::env::current_exe().context("failed to resolve current executable")?;
     let mut command = Command::new(codex_bin);
     command
@@ -98,7 +106,7 @@ fn run_exec_turn(home: &BotHome, job: &mut JobRecord, turn: u32) -> Result<TurnO
         .arg("--cd")
         .arg(&job.cwd)
         .arg("--output-last-message")
-        .arg(home.last_message_file(&job.id))
+        .arg(&last_message_file)
         .args(&job.codex_args);
     match (turn > 1, job.thread_id.clone()) {
         (true, Some(thread_id)) => {
@@ -167,7 +175,7 @@ fn run_exec_turn(home: &BotHome, job: &mut JobRecord, turn: u32) -> Result<TurnO
     }
 
     let status = child.wait().context("failed to wait for codex exec")?;
-    let last_message = std::fs::read_to_string(home.last_message_file(&job.id))
+    let last_message = std::fs::read_to_string(&last_message_file)
         .ok()
         .map(|message| last_message_excerpt(&message))
         .filter(|message| !message.is_empty());
