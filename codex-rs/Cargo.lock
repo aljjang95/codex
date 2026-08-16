@@ -2324,6 +2324,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "codex-bot"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "clap",
+ "codex-utils-cli",
+ "libc",
+ "pretty_assertions",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml 0.9.11+spec-1.1.0",
+ "uuid",
+ "windows-sys 0.52.0",
+]
+
+[[package]]
 name = "codex-build-info"
 version = "0.0.0"
 dependencies = [
@@ -2383,6 +2401,7 @@ dependencies = [
  "codex-app-server-protocol",
  "codex-app-server-test-client",
  "codex-arg0",
+ "codex-bot",
  "codex-chatgpt",
  "codex-cloud-config",
  "codex-cloud-tasks",
@@ -2424,6 +2443,7 @@ dependencies = [
  "codex-utils-cli",
  "codex-utils-path",
  "codex-windows-sandbox",
+ "core_test_support",
  "crossterm",
  "futures",
  "http 1.4.0",

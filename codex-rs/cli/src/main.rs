@@ -8,6 +8,7 @@ use codex_app_server_daemon::LifecycleCommand as AppServerLifecycleCommand;
 use codex_app_server_daemon::RemoteControlMode as AppServerRemoteControlMode;
 use codex_arg0::Arg0DispatchPaths;
 use codex_arg0::arg0_dispatch_or_else;
+use codex_bot::BotCli;
 use codex_chatgpt::apply_command::ApplyCommand;
 use codex_chatgpt::apply_command::run_apply_command;
 use codex_cli::read_access_token_from_stdin;
@@ -205,6 +206,14 @@ enum Subcommand {
     /// [EXPERIMENTAL] Browse tasks from Codex Cloud and apply changes locally.
     #[clap(name = "cloud", alias = "cloud-tasks")]
     Cloud(CloudTasksCli),
+
+    /// Grok Bot-style work structure: the interactive session stays a fast
+    /// dispatcher while heavy prompts run on detached background workers
+    /// (unattended `codex exec`). Follow-ups are routed to the worker that
+    /// owns the job, and `codex bot tick` picks up queued jobs and due
+    /// routines from a local inbox (run it manually, from Windows Task
+    /// Scheduler, or from cron).
+    Bot(BotCli),
 
     /// Internal: run the responses API proxy.
     #[clap(hide = true)]
@@ -1485,6 +1494,16 @@ async fn cli_main(
             codex_cloud_tasks::run_main(cloud_cli, arg0_paths.codex_linux_sandbox_exe.clone())
                 .await?;
         }
+        Some(Subcommand::Bot(mut bot_cli)) => {
+            reject_remote_mode_for_subcommand(
+                root_remote.as_deref(),
+                root_remote_auth_token_env.as_deref(),
+                "bot",
+            )?;
+            prepend_config_flags(&mut bot_cli.config_overrides, root_config_overrides.clone());
+            let codex_home = find_codex_home()?;
+            codex_bot::run_main(bot_cli, codex_home.as_path())?;
+        }
         Some(Subcommand::Sandbox(mut sandbox_cli)) => {
             let config_profile = sandbox_cli
                 .config_profile
@@ -2294,6 +2313,7 @@ fn unsupported_subcommand_name_for_strict_config(
         Some(Subcommand::Completion(_)) => Some("completion"),
         Some(Subcommand::Update) => Some("update"),
         Some(Subcommand::Cloud(_)) => Some("cloud"),
+        Some(Subcommand::Bot(_)) => Some("bot"),
         Some(Subcommand::Sandbox(_)) => Some("sandbox"),
         Some(Subcommand::Debug(_)) => Some("debug"),
         Some(Subcommand::Execpolicy(_)) => Some("execpolicy"),
