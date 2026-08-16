@@ -170,8 +170,8 @@ async fn bot_dispatch_runs_worker_and_follow_up_resumes_same_thread() -> Result<
     let response_mock = responses::mount_sse_sequence(
         &server,
         vec![
-            exec_sse_response(0, "first turn done"),
-            exec_sse_response(1, "follow-up done"),
+            exec_sse_response(/*index*/ 0, "first turn done"),
+            exec_sse_response(/*index*/ 1, "follow-up done"),
         ],
     )
     .await;

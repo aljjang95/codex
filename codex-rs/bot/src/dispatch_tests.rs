@@ -99,7 +99,7 @@ fn follow_up_waits_while_parent_is_mid_turn() {
 #[test]
 fn follow_up_to_thread_less_job_is_rejected() {
     let (_dir, home) = test_home();
-    let job = finished_job(&home, "jb-20260816-100000-cccccc", None);
+    let job = finished_job(&home, "jb-20260816-100000-cccccc", /*thread_id*/ None);
     let entry = enqueue_follow_up(&home, &job.id, "more".to_string()).expect("enqueue");
     let entry_path = home.inbox_dir().join(format!("{}.json", entry.id()));
     let outcome = start_entry(&home, &entry_path, &entry).expect("start entry");
