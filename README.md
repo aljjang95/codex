@@ -14,94 +14,51 @@
 
 ---
 
-## Run Codex like Grok Bot (dispatcher + workers + inbox)
+## One window, like Grok Bot / Grok Bot처럼: 창 하나면 됩니다
 
-The interactive session stays a lightweight dispatcher — heavy, multi-step
-work is handed to detached background workers built on the existing unattended
-`codex exec` path, so the chat window is never blocked. State lives under
-`$CODEX_HOME/bot` (`~/.codex/bot` by default).
+**English —** Run `codex bot`. That is the whole workflow: ONE durable
+dispatcher thread that reopens every time you launch it. You never start a
+second Codex session and there is no list of agents to manage. The dispatcher
+answers quickly in that thread; anything heavy or multi-step is handed to
+invisible background workers (unattended `codex exec`, sandboxed, approvals
+only for genuinely dangerous access). Say "also update the docs" about a
+running job and it is routed to *that* worker, never a new one. Close the
+window, come back later — same thread, and the results of jobs that finished
+while you were away are delivered to you right there. Recurring work goes in
+`~/.codex/bot/routines.toml`; while the window is open an embedded ticker
+runs the inbox, and for fully unattended operation schedule
+`codex bot tick` (Windows: `schtasks /Create /SC MINUTE /MO 5 /TN
+"codex-bot-tick" /TR "codex bot tick"`, macOS/Linux cron:
+`*/5 * * * * codex bot tick`).
 
-```shell
-# 1) Hand heavy work to a background worker and get your prompt back instantly.
-codex bot dispatch "refactor the parser module and make the tests pass"
-#    -> job jb-20260816-101530-1a2b3c: worker started (turn 1)
-
-# 2) A follow-up goes to THAT worker's thread, not a new one.
-codex bot dispatch --follow-up jb-20260816-101530-1a2b3c "also update the docs"
-
-# 3) Or queue work in the inbox and let the scheduled tick pick it up.
-codex bot enqueue "nightly: triage new issues"
-codex bot tick            # picks up queued jobs + due routines, spawns workers
-codex bot tick --dry-run  # shows what would happen without starting anything
-
-# 4) Watch progress.
-codex bot list
-codex bot show jb-20260816-101530-1a2b3c
-```
-
-Recurring routines (same idea as Grok Bot routines) are declared in
-`$CODEX_HOME/bot/routines.toml` and enqueued by `codex bot tick`:
-
-```toml
-[[routines]]
-name = "morning-report"
-prompt = "Summarize overnight CI failures and open PR reviews."
-every = "1h"
-```
-
-Schedule the tick on Windows (PowerShell / Task Scheduler):
-
-```powershell
-schtasks /Create /SC MINUTE /MO 5 /TN "codex-bot-tick" /TR "codex bot tick"
-```
-
-or with cron on macOS/Linux:
-
-```cron
-*/5 * * * * codex bot tick
-```
-
-Safety: workers run the unattended `codex exec` path — approvals are `never`
-and the default sandbox is `workspace-write`, so a worker cannot silently
-delete files outside its workspace or spend money. Anything genuinely
-dangerous simply fails instead of waiting on a human. Full access requires an
-explicit `--sandbox danger-full-access` at dispatch time. Prefer MCP servers
-(`codex mcp add ...`) when a service has a connector.
-
-See [`codex-rs/bot/README.md`](./codex-rs/bot/README.md) for the full design
-(inbox layout, job records, follow-up routing, reaping).
-
-## Grok Bot처럼 실행하기 (디스패처 + 백그라운드 워커 + 인박스)
-
-대화 세션은 가벼운 디스패처로 남고, 무겁고 여러 단계가 필요한 작업은 분리된
-백그라운드 워커(`codex exec` 무인 실행 경로)에게 넘깁니다. 채팅 창은 절대
-막히지 않습니다. 상태는 `$CODEX_HOME/bot`(기본 `~/.codex/bot`)에 저장됩니다.
+**한국어 —** `codex bot` 하나만 실행하면 됩니다. 항상 같은 대화 스레드가 다시
+열리는, 하나뿐인 상주 디스패처 창입니다. 작업마다 새 세션을 열 필요가 없고
+관리해야 할 에이전트 목록도 없습니다. 디스패처는 그 스레드에서 바로바로
+답하고, 무겁거나 여러 단계가 필요한 일은 보이지 않는 백그라운드 워커(무인
+`codex exec`, 샌드박스 적용, 정말 위험한 접근에만 승인 필요)에게 넘깁니다.
+진행 중인 작업에 "문서도 같이 업데이트해 줘"라고 하면 새 워커가 아니라 그
+작업을 맡은 워커에게 전달됩니다. 창을 닫았다가 나중에 돌아오면 같은
+스레드에서, 자리를 비운 사이 끝난 작업의 결과를 바로 받아볼 수 있습니다.
+반복 루틴은 `~/.codex/bot/routines.toml`에 선언하면 되고, 창이 열려 있는
+동안은 내장 티커가 인박스를 처리하며, 완전 무인 운영은 `codex bot tick`을
+Windows 작업 스케줄러나 cron에 등록하면 됩니다.
 
 ```shell
-# 1) 무거운 작업을 백그라운드 워커에게 넘기고 즉시 돌아옵니다.
-codex bot dispatch "파서 모듈을 리팩터링하고 테스트를 통과시켜 줘"
-
-# 2) 후속 지시는 새 워커가 아니라 그 작업을 맡은 워커(같은 스레드)로 전달됩니다.
-codex bot dispatch --follow-up <JOB_ID> "문서도 같이 업데이트해 줘"
-
-# 3) 인박스에 작업을 쌓아두고 tick이 주기적으로 처리하게 할 수도 있습니다.
-codex bot enqueue "새로 올라온 이슈를 분류해 줘"
-codex bot tick            # 대기 중인 작업 + 예정된 루틴을 워커로 실행
-codex bot tick --dry-run  # 실제 실행 없이 어떤 일이 일어날지 미리 보기
-
-# 4) 진행 상황 확인.
-codex bot list
-codex bot show <JOB_ID>
+codex bot                 # the always-on window (same durable thread every time)
+codex bot chat --new      # start a fresh dispatcher thread (jobs are kept)
+codex bot list            # background jobs at a glance
+codex bot show <JOB_ID>   # one job's full record and latest result
+codex bot tick            # standalone heartbeat for Task Scheduler / cron
 ```
 
-반복 루틴은 `$CODEX_HOME/bot/routines.toml`에 선언하고, Windows 작업
-스케줄러(`schtasks /Create /SC MINUTE /MO 5 /TN "codex-bot-tick" /TR "codex bot tick"`)
-또는 cron으로 `codex bot tick`을 주기 실행하면 됩니다.
-
-안전 장치: 워커는 승인 프롬프트 없이(`never`) 기본 `workspace-write` 샌드박스로
-실행되므로, 워크스페이스 밖 파일을 지우거나 결제를 하는 등 위험한 동작은
-조용히 실행되지 않고 실패합니다. 전체 접근이 필요하면 디스패치할 때
-`--sandbox danger-full-access`를 명시적으로 지정해야 합니다.
+The worker bus underneath (`enqueue`, `dispatch`, the inbox layout, job
+records, follow-up routing, reaping) is documented in
+[`codex-rs/bot/README.md`](./codex-rs/bot/README.md). Workers default to the
+`workspace-write` sandbox with approvals `never`: nothing silently deletes
+files outside the workspace or spends money — dangerous actions fail instead
+of waiting on a human, and full access requires an explicit
+`--sandbox danger-full-access` per job. Prefer MCP connectors
+(`codex mcp add ...`) when a service has one.
 
 ---
 

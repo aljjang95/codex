@@ -7,22 +7,32 @@ use std::path::PathBuf;
 
 /// Grok Bot-style work structure for Codex.
 ///
-/// The interactive session (or you) acts as a dispatcher: heavy, multi-step
-/// work is handed to detached background workers driven by `codex exec`, so
-/// the chat window is never blocked. Follow-ups are routed to the worker that
-/// owns the job. A local inbox plus `codex bot tick` (run manually, from
-/// Windows Task Scheduler, or cron) picks up queued jobs and due routines.
+/// `codex bot` (no subcommand) opens the always-on dispatcher window: ONE
+/// durable thread that is reopened on every launch. The dispatcher answers
+/// quickly in that thread and hands heavy, multi-step work to detached
+/// background workers driven by unattended `codex exec` — the chat window is
+/// never blocked and no second session is ever needed. Follow-ups are routed
+/// to the worker that owns the job. A local inbox plus `codex bot tick`
+/// (embedded in the window, or run from Windows Task Scheduler or cron)
+/// picks up queued jobs and due routines.
 #[derive(Debug, Parser)]
 pub struct BotCli {
     #[clap(skip)]
     pub config_overrides: CliConfigOverrides,
 
+    /// Defaults to `chat`: open the always-on dispatcher window.
     #[command(subcommand)]
-    pub command: BotSubcommand,
+    pub command: Option<BotSubcommand>,
 }
 
 #[derive(Debug, clap::Subcommand)]
 pub enum BotSubcommand {
+    /// Open the always-on dispatcher window (the default when no subcommand
+    /// is given). Reopens the same durable thread every time; background
+    /// jobs keep running when the window is closed, and finished results are
+    /// delivered into the thread on your next visit.
+    Chat(ChatArgs),
+
     /// Hand a prompt to a background worker right now and return immediately.
     Dispatch(DispatchArgs),
 
@@ -41,6 +51,38 @@ pub enum BotSubcommand {
     /// Internal: worker supervisor spawned by dispatch/tick.
     #[clap(hide = true)]
     Worker(WorkerArgs),
+}
+
+#[derive(Debug, Parser)]
+pub struct ChatArgs {
+    /// Override the bot state directory (default: `$CODEX_HOME/bot`).
+    #[arg(long = "bot-dir", value_name = "DIR")]
+    pub bot_dir: Option<PathBuf>,
+
+    /// Start a fresh dispatcher thread. Jobs, routines, and history of the
+    /// old thread are kept on disk; only the window's thread changes.
+    #[arg(long = "new", default_value_t = false)]
+    pub new_thread: bool,
+
+    /// Seconds between background dispatcher ticks while the window is open
+    /// (0 disables the embedded ticker).
+    #[arg(long = "tick-interval", value_name = "SECS", default_value_t = 5)]
+    pub tick_interval_secs: u64,
+
+    /// Maximum number of background workers running at the same time.
+    #[arg(long = "max-parallel", value_name = "N", default_value_t = 4)]
+    pub max_parallel: usize,
+}
+
+impl Default for ChatArgs {
+    fn default() -> Self {
+        Self {
+            bot_dir: None,
+            new_thread: false,
+            tick_interval_secs: 5,
+            max_parallel: 4,
+        }
+    }
 }
 
 #[derive(Debug, Parser)]

@@ -1,10 +1,26 @@
 # codex-bot
 
-Grok Bot-style work structure for Codex: a fast **dispatcher**, detached
-background **workers**, and a local **inbox** with scheduled **ticks**.
+Grok Bot-style work structure for Codex: ONE always-on **dispatcher window**,
+invisible background **workers**, and a local **inbox** with **ticks**.
 
-This crate deliberately reuses the existing unattended primitives instead of
-inventing new ones:
+The product shape is deliberately "one conversation":
+
+- `codex bot` opens the dispatcher window — the same durable thread every
+  launch. Memory, jobs, and routines attach to that one thread; the user never
+  opens a second Codex session and never manages a list of agents.
+- The dispatcher answers quickly in-thread. Heavy, multi-step work is handed
+  to background workers by enqueueing it on the bus; the chat never blocks.
+- While the window is open, an embedded ticker (in the launcher process,
+  outside the session sandbox) drains the inbox every few seconds, so work the
+  model enqueues in-thread starts within seconds without approval prompts.
+  The bot directory is added to the session's writable sandbox roots for
+  exactly this purpose.
+- When the user returns, the launcher injects a short status update into the
+  thread about jobs that finished while they were away — they just get the
+  result, in the same conversation.
+
+This crate reuses the existing unattended primitives instead of inventing new
+ones:
 
 - Workers are plain `codex exec --json` processes (approvals `never`,
   sandboxed) supervised by a hidden `codex bot worker` process.
@@ -12,14 +28,19 @@ inventing new ones:
   follow-up to a running job goes to **that** worker's thread, never a new one.
 - The thread id is captured from the `thread.started` event of the JSONL
   stream and persisted in the job record.
+- The dispatcher window itself is the standard interactive UI resumed onto a
+  pinned thread id; a briefing seeded as the thread's first message teaches
+  the model to dispatch instead of doing heavy work inline.
 
 ## Commands
 
 | Command | What it does |
 | --- | --- |
+| `codex bot` / `codex bot chat` | Open the always-on dispatcher window (one durable thread, reopened every launch). |
+| `codex bot chat --new` | Start a fresh dispatcher thread; jobs and routines are kept. |
 | `codex bot dispatch "<prompt>"` | Queue + start a detached worker right now; returns immediately with a job id. |
 | `codex bot dispatch --follow-up <JOB_ID> "<prompt>"` | Route another prompt to the job's existing thread. If the job is mid-turn, the follow-up waits in the inbox. |
-| `codex bot enqueue "<prompt>"` | Queue only; the next `tick` starts it. |
+| `codex bot enqueue "<prompt>"` | Queue only; the next tick (embedded or scheduled) starts it. |
 | `codex bot tick` | Reap dead workers, enqueue due routines, drain the inbox (up to `--max-parallel` workers). |
 | `codex bot tick --dry-run` | Report what would happen without touching anything. |
 | `codex bot list` | Jobs and queued inbox entries. |
@@ -28,6 +49,11 @@ inventing new ones:
 `dispatch`/`enqueue` accept `-C/--cd`, `-s/--sandbox`, `-m/--model` and the
 global `-c key=value` config overrides; these are stored on the job and passed
 through to every `codex exec` turn.
+
+Concurrent dispatchers are safe: inbox entries are claimed by an atomic
+rename before a worker is spawned, and non-dry ticks serialize on
+`state/tick.lock`, so the embedded ticker, a scheduled tick, and a manual
+`dispatch` can never start the same job twice.
 
 ## On-disk layout
 
@@ -40,7 +66,9 @@ $CODEX_HOME/bot/               (override with --bot-dir)
   jobs/<job-id>/last-message.txt      final agent message of the latest turn
   jobs/<job-id>/worker.log     worker supervisor + exec stderr
   routines.toml                recurring routines (see below)
+  state/dispatcher.json        durable dispatcher thread id + last visit time
   state/routines.json          last-enqueued timestamps per routine
+  state/tick.lock              serializes concurrent non-dry ticks
 ```
 
 Write ownership is simple on purpose: the dispatcher creates `job.json` once

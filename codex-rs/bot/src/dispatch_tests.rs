@@ -181,6 +181,70 @@ fn tick_respects_max_parallel() {
 }
 
 #[test]
+fn claimed_entries_cannot_be_started_twice() {
+    let (_dir, home) = test_home();
+    let job = finished_job(&home, "jb-20260816-100000-ffffff", Some("thread-1"));
+    let entry = enqueue_follow_up(&home, &job.id, "more".to_string()).expect("enqueue");
+    let entry_path = home.inbox_dir().join(format!("{}.json", entry.id()));
+
+    // Simulate another dispatcher having claimed the entry first.
+    let claimed = claim_entry(&entry_path).expect("claim").expect("claimable");
+    assert_eq!(
+        start_entry(&home, &entry_path, &entry).expect("start entry"),
+        StartOutcome::AlreadyClaimed
+    );
+    // Second claim attempt also loses.
+    assert_eq!(claim_entry(&entry_path).expect("claim"), None);
+    std::fs::remove_file(claimed).expect("cleanup");
+}
+
+#[test]
+fn waiting_follow_up_is_requeued_after_claim() {
+    let (_dir, home) = test_home();
+    let mut job = finished_job(&home, "jb-20260816-100000-gggggg", Some("thread-1"));
+    job.status = JobStatus::Running;
+    job.pid = Some(std::process::id());
+    save_job(&home, &job).expect("save running job");
+
+    let entry = enqueue_follow_up(&home, &job.id, "more".to_string()).expect("enqueue");
+    let entry_path = home.inbox_dir().join(format!("{}.json", entry.id()));
+    let outcome = start_entry(&home, &entry_path, &entry).expect("start entry");
+    assert!(matches!(outcome, StartOutcome::Waiting { .. }));
+    // The original inbox file is back in place for the next tick.
+    assert!(entry_path.exists());
+}
+
+#[test]
+fn concurrent_ticks_skip_when_lock_is_held() {
+    let (_dir, home) = test_home();
+    let lock = try_acquire_tick_lock(&home).expect("lock").expect("free");
+    let report = run_tick(
+        &home,
+        TickOptions {
+            dry_run: false,
+            max_parallel: 4,
+        },
+    )
+    .expect("tick");
+    assert_eq!(
+        report,
+        vec!["another dispatcher tick is in progress; skipped".to_string()]
+    );
+    drop(lock);
+
+    // Once released, ticks proceed normally.
+    let report = run_tick(
+        &home,
+        TickOptions {
+            dry_run: false,
+            max_parallel: 4,
+        },
+    )
+    .expect("tick");
+    assert_eq!(report, vec!["nothing to do".to_string()]);
+}
+
+#[test]
 fn reap_reason_detects_dead_and_stale_workers() {
     let now = Utc.with_ymd_and_hms(2026, 8, 16, 10, 0, 0).unwrap();
     let (_dir, home) = test_home();

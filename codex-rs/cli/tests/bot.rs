@@ -10,6 +10,7 @@ use anyhow::Result;
 use codex_login::CODEX_API_KEY_ENV_VAR;
 use core_test_support::responses;
 use core_test_support::skip_if_no_network;
+use predicates::boolean::PredicateBooleanExt;
 use predicates::str::contains;
 use serde_json::Value;
 use std::path::Path;
@@ -117,11 +118,37 @@ fn bot_help_documents_dispatcher_worker_tick_flow() -> Result<()> {
         .arg("--help")
         .assert()
         .success()
-        .stdout(contains("dispatcher"))
+        .stdout(contains("always-on dispatcher window"))
+        .stdout(contains("durable thread"))
         .stdout(contains("background workers"))
+        .stdout(contains("chat"))
         .stdout(contains("tick"))
         .stdout(contains("dispatch"))
         .stdout(contains("enqueue"));
+    Ok(())
+}
+
+/// `codex bot` with no subcommand IS the always-on window: it must route to
+/// the interactive UI (which refuses to start without a terminal) after
+/// preparing the durable dispatcher state — never require a second session or
+/// a separate command.
+#[test]
+fn bot_without_subcommand_opens_the_dispatcher_window() -> Result<()> {
+    let env = BotTestEnv::new()?;
+    env.cmd()?
+        // Pin TERM so the refusal message is the stdin TTY check regardless
+        // of the environment running the tests.
+        .env("TERM", "xterm-256color")
+        .arg("bot")
+        .assert()
+        .failure()
+        .stderr(contains("not a terminal").or(contains("not a TTY")));
+
+    // The launcher prepared the durable dispatcher state before the UI
+    // refused to start without a TTY.
+    let state_file = env.bot_dir().join("state").join("dispatcher.json");
+    let state: Value = serde_json::from_str(&std::fs::read_to_string(&state_file)?)?;
+    assert!(state.get("last_seen_at").is_some_and(|v| !v.is_null()));
     Ok(())
 }
 

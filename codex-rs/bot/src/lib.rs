@@ -1,24 +1,39 @@
 //! Grok Bot-style dispatcher/worker/inbox support for Codex.
 //!
-//! This crate turns Codex into a dispatcher + background-worker system:
+//! This crate turns Codex into ONE always-on dispatcher window plus invisible
+//! background workers:
 //!
-//! - `codex bot dispatch` hands a prompt to a detached worker and returns
-//!   immediately, so an interactive session is never blocked by heavy work.
-//! - Workers run the existing unattended path (`codex exec --json`, approvals
-//!   `never`, sandboxed) and record their state under `$CODEX_HOME/bot`.
-//! - `codex bot dispatch --follow-up <JOB_ID>` routes another prompt to the
-//!   worker that owns the job (`codex exec resume <thread_id>`).
-//! - `codex bot tick` is the scheduled heartbeat: it picks up queued jobs and
-//!   due routines from the inbox, spawns workers, and reaps dead ones.
+//! - `codex bot` opens the durable dispatcher thread — the same thread every
+//!   time. Memory, jobs, and routines attach to it; there is never a reason
+//!   to open a second Codex session. While the window is open an embedded
+//!   ticker drains the inbox, and when the user returns, results of finished
+//!   jobs are delivered into the thread.
+//! - `codex bot enqueue`/`dispatch` hand a prompt to a detached worker so
+//!   the chat is never blocked by heavy work. Workers run the existing
+//!   unattended path (`codex exec --json`, approvals `never`, sandboxed) and
+//!   record their state under `$CODEX_HOME/bot`.
+//! - `--follow-up <JOB_ID>` routes another prompt to the worker that owns
+//!   the job (`codex exec resume <thread_id>`), never a new one.
+//! - `codex bot tick` is the standalone heartbeat for schedulers: it picks up
+//!   queued jobs and due routines from the inbox, spawns workers, and reaps
+//!   dead ones.
 
+mod chat;
 mod cli;
 mod dispatch;
 mod routines;
 mod store;
 mod worker;
 
+pub use chat::BackgroundTicker;
+pub use chat::ChatLaunch;
+pub use chat::ThreadChoice;
+pub use chat::prepare_chat_launch;
+pub use chat::record_chat_exit;
+pub use chat::spawn_background_ticker;
 pub use cli::BotCli;
 pub use cli::BotSubcommand;
+pub use cli::ChatArgs;
 
 use crate::cli::DispatchArgs;
 use crate::dispatch::NewJobParams;
@@ -31,7 +46,10 @@ use anyhow::Result;
 use std::io::Read;
 use std::path::Path;
 
-/// Entry point for `codex bot`. `codex_home` is the resolved `$CODEX_HOME`.
+/// Entry point for the non-interactive `codex bot` subcommands (the worker
+/// bus). The interactive dispatcher window (`codex bot` / `codex bot chat`)
+/// is launched by the `codex` binary itself around its TUI.
+/// `codex_home` is the resolved `$CODEX_HOME`.
 pub fn run_main(cli: BotCli, codex_home: &Path) -> Result<()> {
     let BotCli {
         config_overrides,
@@ -39,7 +57,12 @@ pub fn run_main(cli: BotCli, codex_home: &Path) -> Result<()> {
     } = cli;
     let default_bot_dir = codex_home.join("bot");
     match command {
-        BotSubcommand::Dispatch(args) => {
+        None | Some(BotSubcommand::Chat(_)) => {
+            anyhow::bail!(
+                "the dispatcher window is launched by the codex binary; this is a wiring bug"
+            );
+        }
+        Some(BotSubcommand::Dispatch(args)) => {
             let home = bot_home(args.bot_dir.as_deref(), &default_bot_dir);
             let entry = enqueue(&home, args, config_overrides.raw_overrides)?;
             let entry_path = home.inbox_dir().join(format!("{}.json", entry.id()));
@@ -55,14 +78,20 @@ pub fn run_main(cli: BotCli, codex_home: &Path) -> Result<()> {
                 StartOutcome::Rejected { reason } => {
                     anyhow::bail!("cannot dispatch {}: {reason}", entry.id());
                 }
+                StartOutcome::AlreadyClaimed => {
+                    println!(
+                        "{} was already picked up by the background dispatcher",
+                        entry.id()
+                    );
+                }
             }
         }
-        BotSubcommand::Enqueue(args) => {
+        Some(BotSubcommand::Enqueue(args)) => {
             let home = bot_home(args.bot_dir.as_deref(), &default_bot_dir);
             let entry = enqueue(&home, args, config_overrides.raw_overrides)?;
             println!("queued {}: run `codex bot tick` to start it", entry.id());
         }
-        BotSubcommand::Tick(args) => {
+        Some(BotSubcommand::Tick(args)) => {
             let home = bot_home(args.bot_dir.as_deref(), &default_bot_dir);
             let report = dispatch::run_tick(
                 &home,
@@ -75,11 +104,11 @@ pub fn run_main(cli: BotCli, codex_home: &Path) -> Result<()> {
                 println!("{line}");
             }
         }
-        BotSubcommand::List(args) => {
+        Some(BotSubcommand::List(args)) => {
             let home = bot_home(args.bot_dir.as_deref(), &default_bot_dir);
             print_list(&home)?;
         }
-        BotSubcommand::Show(args) => {
+        Some(BotSubcommand::Show(args)) => {
             let home = bot_home(args.bot_dir.as_deref(), &default_bot_dir);
             let job = store::load_job(&home, &args.job_id)?;
             println!(
@@ -87,7 +116,7 @@ pub fn run_main(cli: BotCli, codex_home: &Path) -> Result<()> {
                 serde_json::to_string_pretty(&job).context("failed to render job record")?
             );
         }
-        BotSubcommand::Worker(args) => {
+        Some(BotSubcommand::Worker(args)) => {
             let home = BotHome::new(args.bot_dir);
             worker::run_worker(&home, &args.job_id, args.turn)?;
         }

@@ -9,6 +9,8 @@ use codex_app_server_daemon::RemoteControlMode as AppServerRemoteControlMode;
 use codex_arg0::Arg0DispatchPaths;
 use codex_arg0::arg0_dispatch_or_else;
 use codex_bot::BotCli;
+use codex_bot::BotSubcommand;
+use codex_bot::ChatArgs as BotChatArgs;
 use codex_chatgpt::apply_command::ApplyCommand;
 use codex_chatgpt::apply_command::run_apply_command;
 use codex_cli::read_access_token_from_stdin;
@@ -47,6 +49,7 @@ use supports_color::Stream;
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod app_cmd;
+mod bot_chat;
 mod cloud_config;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod desktop_app;
@@ -207,12 +210,13 @@ enum Subcommand {
     #[clap(name = "cloud", alias = "cloud-tasks")]
     Cloud(CloudTasksCli),
 
-    /// Grok Bot-style work structure: the interactive session stays a fast
-    /// dispatcher while heavy prompts run on detached background workers
-    /// (unattended `codex exec`). Follow-ups are routed to the worker that
-    /// owns the job, and `codex bot tick` picks up queued jobs and due
-    /// routines from a local inbox (run it manually, from Windows Task
-    /// Scheduler, or from cron).
+    /// Grok Bot-style work structure: `codex bot` opens the always-on
+    /// dispatcher window — ONE durable thread reopened on every launch, never
+    /// a second session. The dispatcher answers fast in that thread while
+    /// heavy prompts run on detached background workers (unattended
+    /// `codex exec`); follow-ups are routed to the worker that owns the job,
+    /// and queued jobs, results, and routines flow through a local inbox
+    /// (ticked from inside the window, Windows Task Scheduler, or cron).
     Bot(BotCli),
 
     /// Internal: run the responses API proxy.
@@ -1500,9 +1504,35 @@ async fn cli_main(
                 root_remote_auth_token_env.as_deref(),
                 "bot",
             )?;
-            prepend_config_flags(&mut bot_cli.config_overrides, root_config_overrides.clone());
-            let codex_home = find_codex_home()?;
-            codex_bot::run_main(bot_cli, codex_home.as_path())?;
+            match bot_cli.command.take() {
+                // `codex bot` (or `codex bot chat`) IS the always-on window:
+                // one durable thread, reopened on every launch.
+                command @ (None | Some(BotSubcommand::Chat(_))) => {
+                    let chat_args = match command {
+                        Some(BotSubcommand::Chat(chat_args)) => chat_args,
+                        _ => BotChatArgs::default(),
+                    };
+                    let exit_info = bot_chat::run_bot_chat(
+                        chat_args,
+                        interactive,
+                        root_config_overrides.clone(),
+                        root_remote.clone(),
+                        root_remote_auth_token_env.clone(),
+                        arg0_paths.clone(),
+                    )
+                    .await?;
+                    handle_app_exit(exit_info)?;
+                }
+                command @ Some(_) => {
+                    bot_cli.command = command;
+                    prepend_config_flags(
+                        &mut bot_cli.config_overrides,
+                        root_config_overrides.clone(),
+                    );
+                    let codex_home = find_codex_home()?;
+                    codex_bot::run_main(bot_cli, codex_home.as_path())?;
+                }
+            }
         }
         Some(Subcommand::Sandbox(mut sandbox_cli)) => {
             let config_profile = sandbox_cli

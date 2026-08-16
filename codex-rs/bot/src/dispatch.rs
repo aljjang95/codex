@@ -84,11 +84,21 @@ pub enum StartOutcome {
     Waiting { reason: String },
     /// The entry can never run; it was removed from the inbox.
     Rejected { reason: String },
+    /// Another dispatcher (embedded ticker, scheduled tick, or a concurrent
+    /// `dispatch`) claimed the entry first; nothing to do.
+    AlreadyClaimed,
 }
 
 /// Attempts to start one inbox entry immediately (used by `dispatch` and by
 /// `tick` for each drained entry). Capacity limits are the caller's concern.
+///
+/// The entry is first *claimed* by atomically renaming its inbox file, so
+/// concurrent dispatchers (the in-window ticker, a scheduled tick, and
+/// `codex bot dispatch`) can never start the same entry twice.
 pub fn start_entry(home: &BotHome, entry_path: &Path, entry: &InboxEntry) -> Result<StartOutcome> {
+    let Some(claimed_path) = claim_entry(entry_path)? else {
+        return Ok(StartOutcome::AlreadyClaimed);
+    };
     match entry {
         InboxEntry::NewJob {
             id,
@@ -130,10 +140,10 @@ pub fn start_entry(home: &BotHome, entry_path: &Path, entry: &InboxEntry) -> Res
                 failed.error = Some(format!("failed to spawn worker: {err:#}"));
                 failed.updated_at = Utc::now();
                 save_job(home, &failed)?;
-                remove_entry(entry_path)?;
+                remove_entry(&claimed_path)?;
                 return Err(err);
             }
-            remove_entry(entry_path)?;
+            remove_entry(&claimed_path)?;
             Ok(StartOutcome::Started {
                 job_id: id.clone(),
                 turn: 1,
@@ -141,18 +151,23 @@ pub fn start_entry(home: &BotHome, entry_path: &Path, entry: &InboxEntry) -> Res
         }
         InboxEntry::FollowUp { job_id, prompt, .. } => {
             let Ok(mut job) = load_job(home, job_id) else {
-                remove_entry(entry_path)?;
+                remove_entry(&claimed_path)?;
                 return Ok(StartOutcome::Rejected {
                     reason: format!("job {job_id} does not exist"),
                 });
             };
             if job.status.is_active() {
+                // Put the entry back so a later tick delivers it once the
+                // current turn ends.
+                std::fs::rename(&claimed_path, entry_path).with_context(|| {
+                    format!("failed to requeue inbox entry {}", entry_path.display())
+                })?;
                 return Ok(StartOutcome::Waiting {
                     reason: format!("job {job_id} is mid-turn; follow-up stays queued"),
                 });
             }
             if job.thread_id.is_none() {
-                remove_entry(entry_path)?;
+                remove_entry(&claimed_path)?;
                 return Ok(StartOutcome::Rejected {
                     reason: format!("job {job_id} has no thread to resume"),
                 });
@@ -163,13 +178,31 @@ pub fn start_entry(home: &BotHome, entry_path: &Path, entry: &InboxEntry) -> Res
             job.status = JobStatus::Starting;
             job.updated_at = Utc::now();
             save_job(home, &job)?;
-            spawn_worker(home, job_id, turn)?;
-            remove_entry(entry_path)?;
+            if let Err(err) = spawn_worker(home, job_id, turn) {
+                job.status = JobStatus::Failed;
+                job.error = Some(format!("failed to spawn worker: {err:#}"));
+                job.updated_at = Utc::now();
+                save_job(home, &job)?;
+                remove_entry(&claimed_path)?;
+                return Err(err);
+            }
+            remove_entry(&claimed_path)?;
             Ok(StartOutcome::Started {
                 job_id: job_id.clone(),
                 turn,
             })
         }
+    }
+}
+
+/// Atomically claims an inbox entry by renaming it out of the inbox listing.
+/// Returns `None` when another dispatcher claimed it first.
+fn claim_entry(entry_path: &Path) -> Result<Option<PathBuf>> {
+    let claimed = entry_path.with_extension("claimed");
+    match std::fs::rename(entry_path, &claimed) {
+        Ok(()) => Ok(Some(claimed)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err).with_context(|| format!("failed to claim {}", entry_path.display())),
     }
 }
 
@@ -225,6 +258,18 @@ pub struct TickOptions {
 /// One pass over the inbox and routines. Returns human-readable report lines.
 pub fn run_tick(home: &BotHome, options: TickOptions) -> Result<Vec<String>> {
     home.ensure_layout()?;
+    let _lock = if options.dry_run {
+        None
+    } else {
+        match try_acquire_tick_lock(home)? {
+            Some(lock) => Some(lock),
+            None => {
+                return Ok(vec![
+                    "another dispatcher tick is in progress; skipped".to_string(),
+                ]);
+            }
+        }
+    };
     let now = Utc::now();
     let mut report = Vec::new();
 
@@ -248,6 +293,7 @@ pub fn run_tick(home: &BotHome, options: TickOptions) -> Result<Vec<String>> {
     // 2) Enqueue due routines.
     let routines_file = crate::routines::load_routines(home)?;
     let mut routines_state = crate::routines::load_state(home)?;
+    let mut routines_changed = false;
     for routine in crate::routines::due_routines(&routines_file, &routines_state, now) {
         if options.dry_run {
             report.push(format!("would enqueue routine {}", routine.name));
@@ -270,13 +316,14 @@ pub fn run_tick(home: &BotHome, options: TickOptions) -> Result<Vec<String>> {
         routines_state
             .last_enqueued
             .insert(routine.name.clone(), now);
+        routines_changed = true;
         report.push(format!(
             "enqueued routine {} as {}",
             routine.name,
             entry.id()
         ));
     }
-    if !options.dry_run {
+    if routines_changed {
         crate::routines::save_state(home, &routines_state)?;
     }
 
@@ -308,6 +355,9 @@ pub fn run_tick(home: &BotHome, options: TickOptions) -> Result<Vec<String>> {
             StartOutcome::Rejected { reason } => {
                 report.push(format!("rejected {}: {reason}", entry.id()));
             }
+            StartOutcome::AlreadyClaimed => {
+                report.push(format!("{} was claimed by another dispatcher", entry.id()));
+            }
         }
     }
 
@@ -331,6 +381,58 @@ fn dry_run_line(home: &BotHome, entry: &InboxEntry) -> String {
             Err(_) => format!("would reject {id}: job {job_id} does not exist"),
         },
     }
+}
+
+/// Holds `state/tick.lock` while a non-dry tick runs, so the in-window
+/// ticker and scheduled ticks never process routines concurrently.
+struct TickLock {
+    path: PathBuf,
+}
+
+impl Drop for TickLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Tries to take the tick lock. Returns `None` when another live process
+/// holds it; a lock left behind by a dead process is replaced.
+fn try_acquire_tick_lock(home: &BotHome) -> Result<Option<TickLock>> {
+    let path = home.root().join("state").join("tick.lock");
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", parent.display()))?;
+    }
+    for _ in 0..2 {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                use std::io::Write;
+                let _ = write!(file, "{}", std::process::id());
+                return Ok(Some(TickLock { path }));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let holder = std::fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|contents| contents.trim().parse::<u32>().ok());
+                match holder {
+                    Some(pid) if pid_alive(pid) => return Ok(None),
+                    _ => {
+                        // Stale lock from a dead process; remove and retry.
+                        let _ = std::fs::remove_file(&path);
+                    }
+                }
+            }
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("failed to create tick lock {}", path.display()));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Decides whether a job's worker died without recording a result.
